@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>kalp kutusu</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+  body { position: fixed; inset: 0; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; cursor: pointer; touch-action: none; }
+  #nojs { position: fixed; inset: 0; background: #000; color: #ff9ab8; display: flex; align-items: center; justify-content: center;
+    text-align: center; font: 18px/1.5 "Courier New", monospace; padding: 24px; box-sizing: border-box; }
+</style>
+</head>
+<body>
+<noscript><div id="nojs"><p>♥ Bu bir sürpriz kutusu ♥<br><br>Açmak için sana gönderilen linki Safari ya da Chrome'da aç.</p></div></noscript>
+<canvas id="c"></canvas>
+<script>
+{
+// ---------------------------------------------------------------
+//  kalp kutusu — karakterlerle çizilmiş, açıldıkça sürpriz çıkan kalp
+//  Ekran bir karakter ızgarası: her karede her hücre için hangi harfin,
+//  hangi renkte duracağı hesaplanır ve önceden hazırlanmış harf
+//  görüntüleri (atlas) ile çizilir.
+// ---------------------------------------------------------------
+
+// ---------- yardımcılar ----------
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const lerp = (a, b, t) => a + (b - a) * t;
+const mixc = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const easeOut = x => 1 - Math.pow(1 - clamp(x, 0, 1), 3);
+const easeInOut = x => { x = clamp(x, 0, 1); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+let seed = 11;
+const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const rnd = (a, b) => a + (b - a) * Math.random();
+const hash = (a, b) => { let h = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return h - Math.floor(h); };
+// renk: [r,g,b] (0..255) ve parlaklık → nicelenmiş css rengi (atlas büyümesin diye)
+const col = (c, k = 1) => { k = Math.round(clamp(k, 0, 1.6) * 12) / 12; return `rgb(${c[0] * k | 0},${c[1] * k | 0},${c[2] * k | 0})`; };
+
+const P = {
+  red: [235, 40, 60], redD: [150, 20, 40], blue: [60, 120, 255], blueL: [90, 170, 255], purple: [130, 90, 255], purpleL: [175, 120, 255],
+  green: [40, 200, 110], teal: [40, 190, 170], lime: [140, 230, 90], gold: [255, 200, 60], pink: [255, 120, 170], white: [235, 235, 255],
+  frame: [70, 105, 255], frameD: [35, 55, 150], paper: [205, 160, 105], paperD: [120, 80, 45], ink: [255, 90, 120], silver: [215, 220, 235], rose: [240, 150, 150],
+};
+
+// ---------- tuval ve ızgara ----------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W, H, DPR, cw, chh, cols, rows, S, cx0, cy0, FONT, gch, gcl, langLayout = null;
+const atlas = new Map();
+function glyph(ch, c) {
+  const key = ch + c;
+  let g = atlas.get(key);
+  if (!g) {
+    g = document.createElement('canvas'); g.width = cw; g.height = chh;
+    const x = g.getContext('2d'); x.font = FONT; x.fillStyle = c; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.fillText(ch, cw / 2, chh / 2 + 1);
+    atlas.set(key, g);
+  }
+  return g;
+}
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const vw = cv.clientWidth || innerWidth, vh = cv.clientHeight || innerHeight;
+  W = cv.width = Math.round(vw * DPR); H = cv.height = Math.round(vh * DPR);
+  chh = Math.round(clamp(Math.min(vh / 62, vw / 46), 7, 17) * DPR);
+  cw = Math.max(4, Math.round(chh * 0.6));
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / chh);
+  FONT = `bold ${chh}px "Courier New", Menlo, Consolas, monospace`;
+  S = Math.min(W * 0.45, H * 0.39); cx0 = W / 2; cy0 = H * 0.53;
+  gch = new Array(cols * rows); gcl = new Array(cols * rows);
+  atlas.clear(); langLayout = null;
+}
+addEventListener('resize', resize); addEventListener('orientationchange', () => setTimeout(resize, 300));
+if (window.visualViewport) visualViewport.addEventListener('resize', resize);
+resize();
+
+// hücre ↔ dünya koordinatı (dünya: merkez 0,0; yukarı +y)
+const wx = i => ((i + 0.5) * cw - cx0) / S;
+const wy = j => (cy0 - (j + 0.5) * chh) / S;
+const ci = x => Math.floor((cx0 + x * S) / cw);
+const cj = y => Math.floor((cy0 - y * S) / chh);
+function put(i, j, ch, c) { if (i >= 0 && j >= 0 && i < cols && j < rows) { const o = j * cols + i; gch[o] = ch; gcl[o] = c; } }
+function text(i, j, s, c) { for (let k = 0; k < s.length; k++) put(i + k, j, s[k], c); }
+
+// ---------- kalp şekli ----------
+const heartF = (x, y) => { const a = x * x + y * y - 1; return a * a * a - x * x * y * y * y; };
+const R = 0.6, HCY = -0.3, SPLIT = 0.12;              // kutu boyutu, merkezi, kapak/gövde ayrımı
+const FW = 1.5, FH = 1.18;                            // açılınca çıkan çerçeve
+
+// ---------- sürpriz içerikleri ----------
+const params = new URLSearchParams(location.search);
+let msgText = params.get('mesaj');
+if (!msgText && location.hash.length > 1) { try { msgText = decodeURIComponent(location.hash.slice(1)).replace(/-/g, ' '); } catch (e) {} }
+const LETTER = msgText ? msgText.split('|') : ['Sevgilim,', '', 'İyi ki varsın.', 'Seni çok seviyorum.', '', '♥'];
+
+const LANGS = ['Seni seviyorum', "Je t'aime", 'Ich liebe dich', 'Te amo', 'Ti amo', 'I love you', 'Ik hou van jou', 'Jag älskar dig',
+  'Eu te amo', 'Kocham cię', 'Я тебя люблю', "S'agapo", 'Te iubesc', 'Mahal kita', 'Aku cinta kamu', 'Ninakupenda', 'Szeretlek',
+  'Miluji tě', 'Rakastan sinua', 'Volim te', 'Te quiero', '愛してる', '사랑해', '我爱你', 'Jeg elsker deg', 'Mən səni sevirəm', 'Seni seviyorum'];
+function buildLangs(fr) {
+  // çerçeve içindeki kalp alanına satır satır kelimeler yerleştir
+  ctx.font = `${Math.round(chh * 0.78)}px "Courier New", Menlo, monospace`;
+  const out = [], i0 = ci(fr.x0) + 2, i1 = ci(fr.x1) - 2, j0 = cj(fr.y1) + 1, j1 = cj(fr.y0) - 1;
+  const hx0 = (fr.x0 + fr.x1) / 2, hy0 = (fr.y0 + fr.y1) / 2 - 0.04, hr = Math.min(FW, FH) / 2.45;
+  let k = 0;
+  for (let j = j0; j <= j1; j++) {
+    let px = i0 * cw + (j % 2) * cw * 2;
+    while (px < i1 * cw) {
+      const s = LANGS[k++ % LANGS.length], w = ctx.measureText(s).width;
+      const mx = (px + w / 2 - cx0) / S, my = wy(j);
+      if (px + w < i1 * cw && heartF((mx - hx0) / hr, (my - hy0) / hr + 0.15) < 0)
+        out.push({ s, x: px, y: (j + 0.5) * chh, tr: s === 'Seni seviyorum', d: Math.hypot(mx - hx0, (my - hy0) * 1.3) + Math.random() * 0.15, c: col(mixc(P.red, P.pink, Math.random() * 0.4), rnd(0.75, 1.1)) });
+      px += w + cw * 1.5;
+    }
+  }
+  out.sort((a, b) => a.d - b.d);
+  return out;
+}
+
+// havai fişek parçacıkları (dünya koordinatında)
+let sparks = [], nextRocket = 0;
+const SPARK_C = [P.pink, P.gold, P.blueL, P.lime, P.purpleL, P.white, P.red];
+function burst(x, y, heart) {
+  const c = SPARK_C[Math.random() * SPARK_C.length | 0], n = heart ? 46 : 38;
+  for (let k = 0; k < n; k++) {
+    let vx, vy;
+    if (heart) { const t = k / n * 6.283; vx = 16 * Math.sin(t) ** 3 / 16 * 0.32; vy = (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) / 16 * 0.32; }
+    else { const a = Math.random() * 6.283, s = rnd(0.08, 0.34); vx = Math.cos(a) * s; vy = Math.sin(a) * s; }
+    sparks.push({ x, y, vx, vy, life: rnd(1.1, 1.8), age: 0, c, rocket: false });
+  }
+}
+
+// kutu açılırken saçılan pırıltılar
+let glitter = [];
+function glitterBurst() {
+  for (let k = 0; k < 70; k++) {
+    const a = rnd(0.2, Math.PI - 0.2), s = rnd(0.3, 1.1);
+    glitter.push({ x: rnd(-0.5, 0.5) * R, y: HCY + SPLIT * R, vx: Math.cos(a) * s * 0.6, vy: Math.sin(a) * s, age: 0, life: rnd(0.8, 1.6), c: [P.gold, P.pink, P.white][k % 3] });
+  }
+}
+
+// ---------- arka plan yıldızları (yavaşça yukarı akar) ----------
+const STARS = Array.from({ length: 220 }, () => ({ x: Math.random(), y: Math.random(), sp: rnd(0.004, 0.018), ph: rnd(0, 6.28), c: [P.white, P.blueL, P.pink, P.gold][Math.random() * 4 | 0] }));
+
+// ---------- ses: kutu açılınca küçük bir çan ----------
+let AC = null;
+function chime() {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    const now = AC.currentTime;
+    [659.25, 783.99, 987.77, 1318.5].forEach((f, k) => {
+      const o = AC.createOscillator(), g = AC.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0, now + k * 0.11); g.gain.linearRampToValueAtTime(0.05, now + k * 0.11 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + k * 0.11 + 1.2);
+      o.connect(g).connect(AC.destination); o.start(now + k * 0.11); o.stop(now + k * 0.11 + 1.3);
+    });
+  } catch (e) {}
+}
+
+// ---------- durum makinesi ----------
+// kapalı → açılıyor → çerçeve çıkıyor → sürpriz → çerçeve iniyor → kapanıyor → kapalı (sıradaki)
+const SURPRISES = ['diller', 'mektup', 'fisek', 'kolye'];
+const DUR = { opening: 0.9, rising: 0.8, show: 8, hiding: 0.8, closing: 0.8 };
+let phase = 'closed', phaseT = performance.now() / 1000, idx = -1, touched = false;
+function go(p, now) { phase = p; phaseT = now; }
+function advance(now) {
+  if (phase === 'closed') { idx = (idx + 1) % SURPRISES.length; go('opening', now); glitterBurst(); chime(); sparks = []; nextRocket = 0; }
+  else if (phase === 'show') go('hiding', now);
+}
+cv.addEventListener('pointerdown', () => { touched = true; advance(performance.now() / 1000); });
+addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') { touched = true; advance(performance.now() / 1000); } });
+
+// ---------- çizim ----------
+let last = performance.now() / 1000;
+function frame(nowMs) {
+  const now = nowMs / 1000, dt = Math.min(0.05, now - last); last = now;
+  const pt = now - phaseT;
+
+  // aşama geçişleri
+  if (phase === 'opening' && pt > DUR.opening) go('rising', now);
+  else if (phase === 'rising' && pt > DUR.rising) go('show', now);
+  else if (phase === 'show' && pt > DUR.show) go('hiding', now);
+  else if (phase === 'hiding' && pt > DUR.hiding) go('closing', now);
+  else if (phase === 'closing' && pt > DUR.closing) go('closed', now);
+  else if (phase === 'closed' && pt > (touched ? 2.5 : 4.5)) advance(now);
+  const p2 = now - phaseT;
+
+  // kapak açıklığı (0 kapalı, 1 açık) ve çerçeve yüksekliği (0..1)
+  let lid = 0, rise = 0, show = 0;
+  if (phase === 'opening') lid = easeInOut(p2 / DUR.opening);
+  else if (phase === 'rising') { lid = 1; rise = easeOut(p2 / DUR.rising); }
+  else if (phase === 'show') { lid = 1; rise = 1; show = smooth(0, 0.4, p2); }
+  else if (phase === 'hiding') { lid = 1; rise = 1 - easeInOut(p2 / DUR.hiding); show = 1 - smooth(0, 0.3, p2); }
+  else if (phase === 'closing') lid = 1 - easeInOut(p2 / DUR.closing);
+
+  // kapalıyken kalp atışı
+  const beatT = (now % 1.4) / 1.4, beat = phase === 'closed' ? (Math.exp(-((beatT - 0.1) ** 2) / 0.002) + 0.6 * Math.exp(-((beatT - 0.3) ** 2) / 0.002)) : 0;
+  const hs = R * (1 + 0.035 * beat);
+
+  gch.fill(undefined);
+
+  // 1) yıldızlar
+  for (const s of STARS) {
+    s.y -= s.sp * dt; if (s.y < 0) { s.y = 1; s.x = Math.random(); }
+    const tw = 0.5 + 0.5 * Math.sin(now * 2.2 + s.ph);
+    const ch = tw > 0.85 ? '*' : tw > 0.55 ? '+' : '.';
+    put(s.x * cols | 0, s.y * rows | 0, ch, col(s.c, 0.35 + 0.5 * tw));
+  }
+
+  // 2) yan kurdeleler (dalgalanan iki yay)
+  const ribA = smooth(0, 1, 1);
+  for (let j = cj(HCY + 1.35 * R); j <= cj(HCY - 1.2 * R); j++) {
+    const y = wy(j), yy = (y - HCY) / R;
+    for (const sgn of [-1, 1]) {
+      const bx = sgn * (1.32 * R + 0.22 * R * Math.cos(yy * 1.5) + 0.03 * Math.sin(now * 1.6 + yy * 2.5));
+      for (let k = -2; k <= 2; k++) {
+        const i = ci(bx) + k;
+        const edge = Math.abs(k) === 2, shade = 0.45 + 0.25 * Math.sin(now * 2 + j * 0.4 + k);
+        put(i, j, edge ? ':' : (j % 2 ? '=' : '-'), col(edge ? P.white : P.redD, edge ? 0.35 : shade * 1.4));
+      }
+    }
+  }
+
+  // 3) çerçeve ve içindeki sürpriz
+  const baseTop = HCY + SPLIT * R;
+  const fr = { x0: -FW / 2, x1: FW / 2, y0: baseTop - 0.02, y1: baseTop - 0.02 + FH * rise };
+  if (rise > 0.02) {
+    const i0 = ci(fr.x0), i1 = ci(fr.x1), j0 = cj(fr.y1), j1 = cj(fr.y0);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const top = j === j0, bot = j === j1, lft = i === i0, rgt = i === i1;
+      if (top || bot || lft || rgt) {
+        const ch = (top && lft) ? '╔' : (top && rgt) ? '╗' : (bot && lft) ? '╚' : (bot && rgt) ? '╝' : (top || bot) ? '═' : '║';
+        put(i, j, ch, col(P.frame, 1.1));
+      } else if (j === j0 + 1 || j === j1 - 1 || i === i0 + 1 || i === i1 - 1) {
+        put(i, j, (j === j0 + 1 || j === j1 - 1) ? '─' : '│', col(P.frameD, 0.9));
+      } else gch[j * cols + i] = ' ';
+    }
+    if (show > 0) drawSurprise(SURPRISES[idx], fr, now, now - phaseT, show, dt, i0 + 2, i1 - 2, j0 + 2, j1 - 2);
+  }
+
+  // 4) kutunun gövdesi ve kapağı
+  const ang = -lid * 0.5, lift = lid * 1.9, lidA = 1 - smooth(0.55, 1, lid);
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  const jTop = cj(HCY + 1.35 * hs + lift * hs + 0.2), jBot = cj(HCY - 1.05 * hs);
+  const iL = ci(-1.25 * hs), iR = ci(1.25 * hs);
+  for (let j = Math.max(0, jTop); j <= Math.min(rows - 1, jBot); j++) {
+    const y = wy(j);
+    for (let i = Math.max(0, iL); i <= Math.min(cols - 1, iR); i++) {
+      const x = wx(i);
+      let hx = x / hs, hy = (y - HCY) / hs;
+      // gövde (SPLIT altı)
+      if (hy < SPLIT) {
+        const f = heartF(hx, hy);
+        if (f <= 0) {
+          const border = heartF(hx * 1.09, hy * 1.09 + 0.02) > 0;
+          if (border) put(i, j, j % 2 ? '=' : '-', col(P.red, 1.05));
+          else {
+            const t = smooth(-1, SPLIT, hy);
+            const c = mixc(mixc(P.lime, P.green, t), P.teal, smooth(-0.3, 0.6, hx) * 0.5);
+            put(i, j, j % 2 ? '-' : '=', col(c, (j % 2 ? 0.75 : 1.05) * (0.85 + 0.15 * Math.sin(now * 3 + i * 0.3 + j))));
+          }
+          continue;
+        }
+      }
+      // kapak (menteşe etrafında dönüp yukarı kalkar)
+      if (lidA > 0.02) {
+        let lx = hx, ly = hy - lift - SPLIT;
+        const rx = lx * ca - ly * sa, ry = lx * sa + ly * ca;
+        lx = rx; ly = ry + SPLIT;
+        if (ly >= SPLIT && heartF(lx, ly) <= 0) {
+          const border = heartF(lx * 1.09, ly * 1.09 + 0.02) > 0;
+          let c, ch;
+          if (border) { c = P.red; ch = j % 2 ? '=' : '-'; }
+          else if (Math.abs(lx) < 0.035) { c = P.frameD; ch = '|'; }
+          else {
+            const t = smooth(SPLIT, 1.2, ly);
+            c = lx < 0 ? mixc(P.blue, P.blueL, t) : mixc(P.purple, P.purpleL, t);
+            ch = j % 2 ? '-' : '=';
+          }
+          put(i, j, ch, col(c, lidA * (border ? 1.05 : (j % 2 ? 0.75 : 1.05))));
+        }
+      }
+    }
+  }
+  // altın toka noktaları
+  const goldK = 0.8 + 0.4 * Math.sin(now * 4);
+  put(ci(0), cj(HCY + (SPLIT - 0.25) * hs), '@', col(P.gold, goldK));
+  if (lidA > 0.5) {
+    for (const [gx, gy] of [[-0.42, 0.62], [-0.42, 0.48], [0.5, 0.75]]) {
+      let lx = gx, ly = gy - SPLIT;
+      const rx = lx * Math.cos(-ang) - ly * Math.sin(-ang), ry = lx * Math.sin(-ang) + ly * Math.cos(-ang);
+      put(ci(rx * hs), cj(HCY + (ry + SPLIT + lift) * hs), '@', col(P.gold, goldK * lidA));
+    }
+  }
+
+  // 5) pırıltılar
+  for (let k = glitter.length - 1; k >= 0; k--) {
+    const g = glitter[k]; g.age += dt;
+    if (g.age > g.life) { glitter.splice(k, 1); continue; }
+    g.vy -= 0.9 * dt; g.x += g.vx * dt; g.y += g.vy * dt;
+    const a = 1 - g.age / g.life;
+    put(ci(g.x), cj(g.y), a > 0.6 ? '*' : a > 0.3 ? '+' : '.', col(g.c, 0.4 + a));
+  }
+
+  // 6) ipucu yazısı
+  if (phase === 'closed') {
+    const s = touched ? '♥ sıradaki için dokun ♥' : '♥ kutuya dokun ♥';
+    const a = 0.45 + 0.45 * Math.sin(now * 3);
+    text(ci(0) - (s.length >> 1), cj(HCY - 1.22 * R), s, col(P.pink, a));
+  } else if (phase === 'show' && p2 > 2) {
+    const s = 'dokun ›';
+    text(ci(0) - (s.length >> 1), cj(HCY - 1.22 * R), s, col(P.pink, 0.35 + 0.2 * Math.sin(now * 3)));
+  }
+
+  // ızgarayı ekrana bas
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  for (let j = 0, o = 0; j < rows; j++) for (let i = 0; i < cols; i++, o++) {
+    const ch = gch[o];
+    if (ch && ch !== ' ') ctx.drawImage(glyph(ch, gcl[o]), i * cw, j * chh);
+  }
+  // diller sahnesi: kelimeler bütün olarak yazılır (farklı alfabeler için)
+  if (show > 0 && SURPRISES[idx] === 'diller' && langLayout) {
+    const t = now - phaseT;
+    ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+    const n = langLayout.length;
+    for (let k = 0; k < n; k++) {
+      const L = langLayout[k], a = smooth(k / n * 3.2, k / n * 3.2 + 0.4, t) * show;
+      if (a <= 0) continue;
+      const pulse = L.tr ? 0.75 + 0.25 * Math.sin(now * 4) : 1;
+      ctx.globalAlpha = a * pulse;
+      ctx.font = `${L.tr ? 'bold ' : ''}${Math.round(chh * 0.78)}px "Courier New", Menlo, monospace`;
+      ctx.fillStyle = L.tr ? '#ffd0e0' : L.c;
+      ctx.fillText(L.s, L.x, L.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------- sürprizler ----------
+function drawSurprise(kind, fr, now, t, a, dt, i0, i1, j0, j1) {
+  const midX = (fr.x0 + fr.x1) / 2, midY = (fr.y0 + fr.y1) / 2;
+
+  if (kind === 'diller') {
+    if (!langLayout) langLayout = buildLangs(fr);
+    // küçük kalp parıltıları
+    for (let k = 0; k < 14; k++) {
+      const u = hash(k, Math.floor(now * 1.5 + k * 0.37)), v = hash(k + 9, Math.floor(now * 1.5 + k * 0.37));
+      put(i0 + (u * (i1 - i0)) | 0, j0 + (v * (j1 - j0)) | 0, '♥', col(P.pink, 0.25 * a));
+    }
+  }
+
+  else if (kind === 'mektup') {
+    // parşömen dokusu
+    const pi0 = i0 + 2, pi1 = i1 - 2, pj0 = j0 + 1, pj1 = j1 - 1;
+    const unroll = easeOut(t / 1.2);                    // mektup yukarıdan aşağı açılır
+    const lastRow = pj0 + Math.round((pj1 - pj0) * unroll);
+    for (let j = pj0; j <= lastRow; j++) for (let i = pi0; i <= pi1; i++) {
+      const e = Math.min(i - pi0, pi1 - i, j - pj0, pj1 - j);
+      const n = hash(i, j), ch = e === 0 ? (j === pj0 || j === pj1 ? '~' : '/') : n < 0.45 ? '/' : n < 0.8 ? '=' : '-';
+      put(i, j, ch, col(mixc(P.paperD, P.paper, clamp(e / 3, 0, 1) * (0.6 + 0.4 * n)), a * (0.55 + 0.25 * hash(j, i))));
+    }
+    if (unroll > 0.98) {
+      // mesaj: satırlara böl ve harf harf yaz
+      const width = pi1 - pi0 - 4, lines = [];
+      for (const raw of LETTER) {
+        if (!raw) { lines.push(''); continue; }
+        let cur = '';
+        for (const w of raw.split(' ')) { if ((cur + ' ' + w).trim().length > width) { lines.push(cur); cur = w; } else cur = (cur + ' ' + w).trim(); }
+        lines.push(cur);
+      }
+      const total = lines.reduce((s, l) => s + l.length, 0);
+      let shown = Math.floor((t - 1.3) * 16);
+      const startJ = Math.round((pj0 + pj1) / 2 - lines.length / 2);
+      lines.forEach((l, n) => {
+        const j = startJ + n, si = Math.round((pi0 + pi1) / 2 - l.length / 2);
+        if (l.length) for (let i = si - 1; i <= si + l.length; i++) put(i, j, ' ', '#000');
+        const vis = l.slice(0, Math.max(0, shown)); shown -= l.length;
+        text(si, j, vis, col(P.ink, 1.2 * a));
+      });
+      if (shown < 0 && Math.sin(now * 8) > 0) {
+        // yazma imleci
+      }
+    }
+  }
+
+  else if (kind === 'fisek') {
+    nextRocket -= dt;
+    if (nextRocket <= 0 && t < 6.5) {
+      nextRocket = rnd(0.35, 0.75);
+      sparks.push({ x: rnd(fr.x0 + 0.2, fr.x1 - 0.2), y: fr.y0 + 0.05, vx: rnd(-0.05, 0.05), vy: rnd(0.75, 1.0), life: rnd(0.75, 1.05), age: 0, c: P.white, rocket: true, heart: Math.random() < 0.35 });
+    }
+    for (let k = sparks.length - 1; k >= 0; k--) {
+      const s = sparks[k]; s.age += dt;
+      if (s.age > s.life) { if (s.rocket) burst(s.x, s.y, s.heart); sparks.splice(k, 1); continue; }
+      s.vy -= (s.rocket ? 0.35 : 0.25) * dt; s.vx *= 0.985; s.vy *= 0.985;
+      s.x += s.vx * dt; s.y += s.vy * dt;
+      const i = ci(s.x), j = cj(s.y);
+      if (i <= i0 - 1 || i >= i1 + 1 || j <= j0 - 1 || j >= j1 + 1) continue;
+      const l = 1 - s.age / s.life;
+      if (s.rocket) { put(i, j, '|', col(P.gold, 1.2)); put(i, j + 1, '.', col(P.gold, 0.6)); }
+      else put(i, j, l > 0.7 ? '@' : l > 0.45 ? '*' : l > 0.2 ? '+' : '.', col(s.c, (0.3 + l) * a));
+    }
+  }
+
+  else if (kind === 'kolye') {
+    const sw = Math.sin(t * 1.6) * 0.05 * Math.exp(-t * 0.15) + Math.sin(t * 1.1) * 0.015;
+    const drop = easeOut(t / 1.4);
+    const px = midX + sw, py = lerp(fr.y1 + 0.2, midY - 0.12, drop);   // kolye ucu
+    const hr = 0.19;
+    // zincir: iki köşeden kolye ucuna
+    for (const sx of [fr.x0 + 0.18, fr.x1 - 0.18]) {
+      const ax = sx, ay = fr.y1 - 0.02, bx = px, by = py + hr * 1.05;
+      const n = Math.ceil(Math.hypot((bx - ax) * S / cw, (by - ay) * S / chh) * 1.1);
+      for (let k = 0; k <= n; k++) {
+        const u = k / n, sag = Math.sin(u * Math.PI) * 0.04;
+        put(ci(lerp(ax, bx, u)), cj(lerp(ay, by, u) - sag), k % 2 ? 'o' : '-', col(P.silver, (0.6 + 0.3 * Math.sin(now * 3 + k * 0.6)) * a));
+      }
+    }
+    // kalp kolye ucu: gümüş kenar, gül rengi iç, ortada taş, üzerinden geçen parıltı
+    const ia = ci(px - hr * 1.3), ib = ci(px + hr * 1.3), ja = cj(py + hr * 1.4), jb = cj(py - hr * 1.2);
+    const shine = ((t * 0.5) % 1.6) - 0.3;
+    for (let j = ja; j <= jb; j++) for (let i = ia; i <= ib; i++) {
+      const hx = (wx(i) - px) / hr, hy = (wy(j) - py) / hr;
+      if (heartF(hx, hy) > 0) continue;
+      const border = heartF(hx * 1.18, hy * 1.18 + 0.02) > 0;
+      const gem = hx * hx + (hy - 0.15) ** 2 < 0.09;
+      const sh = Math.exp(-(((hx + hy) * 0.5 - (shine * 3 - 1.5)) ** 2) / 0.06);
+      if (gem) put(i, j, '♦', col(P.pink, (1.1 + 0.3 * Math.sin(now * 5)) * a));
+      else if (border) put(i, j, '@', col(mixc(P.silver, P.white, sh), (0.9 + 0.5 * sh) * a));
+      else put(i, j, j % 2 ? '=' : '-', col(mixc(P.rose, P.white, sh), (0.75 + 0.5 * sh) * a));
+    }
+    // ışıltılar
+    for (let k = 0; k < 6; k++) {
+      const ph = (now * 0.8 + k / 6) % 1, ang = k * 1.05 + now * 0.2;
+      if (ph < 0.5) put(ci(px + Math.cos(ang) * hr * 1.8), cj(py + Math.sin(ang) * hr * 1.6), ph < 0.25 ? '+' : '*', col(P.white, (1 - ph * 2) * a));
+    }
+  }
+}
+
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
